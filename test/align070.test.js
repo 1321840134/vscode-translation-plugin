@@ -188,6 +188,55 @@ test('switchEngine：同一入口可切换语音引擎与翻译引擎', async ()
     assert.strictEqual(DEFAULTS['translation.engine'], 'deepl', '应写回 engine 配置');
 });
 
+test('switchEngine：提供语音引擎设置的快速入口（音色/语速）', async () => {
+    const executed = [];
+    const origExec = vscodeStub.commands.executeCommand;
+    vscodeStub.commands.executeCommand = async (cmd, ...args) => {
+        executed.push([cmd, ...args]);
+        return [];
+    };
+    try {
+        await handlers['translation.switchEngine']();
+        const item = quickPickItems.find(i => i.label.includes('打开语音引擎设置'));
+        assert.ok(item, '引擎列表应含"打开语音引擎设置"入口');
+        reset();
+        quickPickResolver = () => item;
+        await handlers['translation.switchEngine']();
+        assert.deepStrictEqual(executed, [['workbench.action.openSettings', 'translation.tts']]);
+    } finally {
+        vscodeStub.commands.executeCommand = origExec;
+    }
+});
+
+test('diagnose：按需运行并把结果写入 diagnose.json（版本号取自扩展清单，激活时不自动运行）', async () => {
+    reset();
+    const origInfo = vscodeStub.window.showInformationMessage;
+    const infos = [];
+    vscodeStub.window.showInformationMessage = msg => { infos.push(msg); return Promise.resolve(undefined); };
+    try {
+        const ctx = {
+            subscriptions: [],
+            globalState: { get: () => true, update: async () => undefined },
+            globalStorageUri: { fsPath: storageDir },
+            extension: { packageJSON: { version: '9.9.9-test' } }
+        };
+        // 命令处理器在激活时闭包捕获 context：先激活，再无参调用
+        require('../out/extension.js').activate(ctx);
+        await handlers['translation.diagnose']();
+        const report = JSON.parse(fs.readFileSync(path.join(storageDir, 'diagnose.json'), 'utf8'));
+        assert.strictEqual(report.version, '9.9.9-test', '版本号应取自扩展清单而非硬编码');
+        assert.strictEqual(report.put, '译(put)');
+        assert.ok(infos[0].includes('诊断记录:'), '弹窗应给出诊断记录文件路径');
+        // 激活不触发自动诊断：重跑激活后不应有额外翻译请求
+        const before = translateCalls.length;
+        require('../out/extension.js').activate(ctx);
+        await new Promise(r => setTimeout(r, 20));
+        assert.strictEqual(translateCalls.length, before, '激活时不应自动发起网络诊断请求');
+    } finally {
+        vscodeStub.window.showInformationMessage = origInfo;
+    }
+});
+
 test('translateDocComment：面板结果携带完整原文 docSource（供原文/译文切换）', async () => {
     reset();
     vscodeStub.commands.executeCommand = async () => []; // 无 hover 文档 → 退回取词

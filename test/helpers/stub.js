@@ -16,6 +16,8 @@ const DEFAULTS = {
     'translation.tts.service': 'auto',
     'translation.tts.openaiModel': 'gpt-4o-mini-tts',
     'translation.tts.openaiVoice': 'alloy',
+    'translation.tts.edgeVoice': '',
+    'translation.tts.edgeSpeed': 0,
     'translation.replace.style': 'original',
     'translation.replace.separator': ' ',
     'translation.panel.position': 'beside',

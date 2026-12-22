@@ -34,5 +34,12 @@ exports.run = async function run() {
     assert.strictEqual(swapped.to, 'en', '中文源应自动换向到英文');
     assert.ok(swapped.text.length > 0);
 
-    console.log('[host-test] 微软引擎链路（Bing 主路径/词典/词性/换向）全部通过');
+    // 4) Edge TTS 朗读（真实宿主内：Chromium 159 签名、音色/语速设置、握手 429 重试）
+    const { synthesize } = require('../../out/tts.js');
+    const audio = await synthesize('你好，世界', 'zh-CN');
+    assert.ok(audio.startsWith('data:audio/mpeg;base64,'), 'Edge TTS 应返回音频数据');
+    const audioBytes = Buffer.from(audio.split(',')[1], 'base64');
+    assert.ok(audioBytes.length > 1000, `Edge TTS 音频过小: ${audioBytes.length}`);
+
+    console.log('[host-test] 微软引擎链路（Bing 主路径/词典/词性/换向）+ Edge TTS 全部通过');
 };

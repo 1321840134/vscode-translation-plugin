@@ -1,11 +1,12 @@
+import * as vscode from 'vscode';
 import * as config from './config';
-import { edgeSpeak } from './edge-tts';
+import { UnsupportedVoiceError, edgeSpeak } from './edge-tts';
 import { openaiSpeak, openaiTtsConfigured } from './openai-tts';
 import { request } from './net';
 
 /**
  * 文本转语音调度：
- * - auto（默认）：Edge 神经网络语音优先，失败回退 Google TTS
+ * - auto（默认）：Edge 神经网络语音优先，失败回退 OpenAI（已配置）/ Google TTS
  * - edge / google / openai：强制指定（openai 需已配置 translation.openai.apiKey）
  */
 export async function synthesize(text: string, lang: string): Promise<string> {
@@ -19,7 +20,7 @@ export async function synthesize(text: string, lang: string): Promise<string> {
     }
     if (service !== 'google') {
         try {
-            const mp3 = await edgeSpeak(text, lang === 'auto' ? 'en' : lang);
+            const mp3 = await synthesizeEdge(text, lang);
             if (mp3.length > 0) {
                 return 'data:audio/mpeg;base64,' + mp3.toString('base64');
             }
@@ -42,6 +43,26 @@ export async function synthesize(text: string, lang: string): Promise<string> {
         }
     }
     return googleTts(text, lang);
+}
+
+/**
+ * Edge 合成：应用音色/语速设置。自定义音色不受服务端支持（关闭码 1007）时，
+ * 对齐参考插件的处理——清空自定义音色并按默认音色重试，保证朗读不中断。
+ */
+async function synthesizeEdge(text: string, lang: string): Promise<Buffer> {
+    const edgeLang = lang === 'auto' ? 'en' : lang;
+    const voice = config.edgeVoice();
+    const speed = config.edgeSpeed();
+    try {
+        return await edgeSpeak(text, edgeLang, voice, speed);
+    } catch (e) {
+        if (!voice || !(e instanceof UnsupportedVoiceError)) {
+            throw e;
+        }
+        await config.setEdgeVoice('');
+        vscode.window.setStatusBarMessage(`Edge 音色 ${voice} 不受支持，已恢复默认音色`, 5000);
+        return edgeSpeak(text, edgeLang, '', speed);
+    }
 }
 
 /** Google TTS 朗读（免费接口） */

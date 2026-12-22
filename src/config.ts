@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { clampEdgeSpeed } from './edge-tts';
 
 function cfg(): vscode.WorkspaceConfiguration {
     return vscode.workspace.getConfiguration('translation');
@@ -64,6 +65,20 @@ export function openaiTtsModel(): string {
 
 export function openaiTtsVoice(): string {
     return cfg().get<string>('tts.openaiVoice') || 'alloy';
+}
+
+/** Edge TTS 音色（ShortName，如 zh-CN-YunxiNeural）；留空按语言自动选择默认音色 */
+export function edgeVoice(): string {
+    return (cfg().get<string>('tts.edgeVoice') ?? '').trim();
+}
+
+export async function setEdgeVoice(voice: string): Promise<void> {
+    await cfg().update('tts.edgeVoice', voice, vscode.ConfigurationTarget.Global);
+}
+
+/** Edge TTS 语速（%），范围 [-50, 100]，0 为正常 */
+export function edgeSpeed(): number {
+    return clampEdgeSpeed(cfg().get<number>('tts.edgeSpeed') ?? 0);
 }
 
 export function alibabaAccessKeyId(): string {

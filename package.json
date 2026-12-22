@@ -2,7 +2,7 @@
   "name": "vscode-translation-plugin",
   "displayName": "Translation",
   "description": "强大的翻译插件：多引擎翻译(微软/Google/DeepL/OpenAI/有道/百度/阿里)、翻译替换、翻译文档、单词本、翻译历史、多引擎语音朗读、自动取词",
-  "version": "0.7.8",
+  "version": "0.8.0",
   "publisher": "vscode-translation-plugin",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -301,6 +301,20 @@
           "default": "alloy",
           "description": "OpenAI TTS 音色（alloy/echo/fable/onyx/nova/shimmer 等）",
           "order": 17
+        },
+        "translation.tts.edgeVoice": {
+          "type": "string",
+          "default": "",
+          "description": "Edge 语音音色（ShortName，如 zh-CN-YunxiNeural、en-US-GuyNeural、ja-JP-KeitaNeural）；留空按语言自动选择默认音色",
+          "order": 18
+        },
+        "translation.tts.edgeSpeed": {
+          "type": "number",
+          "default": 0,
+          "minimum": -50,
+          "maximum": 100,
+          "description": "Edge 语音语速（%）：-50 更慢 ~ 100 更快，0 为正常速度",
+          "order": 19
         },
         "translation.panel.position": {
           "type": "string",

@@ -1,5 +1,6 @@
 import * as config from './config';
 import { FORM_CONTENT_TYPE, formPairsBody, request } from './net';
+import { getUserAgent } from './ua';
 import { Definition } from './services/types';
 import { parseMsDict } from './services/microsoft';
 
@@ -18,9 +19,11 @@ const BING_TRANSLATOR_PAGE = `${BING_ORIGIN}/translator`;
 const BING_TRANSLATE_URL = `${BING_ORIGIN}/ttranslatev3`;
 const BING_DICT_URL = `${BING_ORIGIN}/tlookupv3`;
 
-const BING_UA =
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
-    'Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0';
+/**
+ * Bing 请求的 UA 不带 Edge 标识符（对齐参考插件 v3.9.4 修复 #6509：
+ * 带 Edg/ 的 UA 会被 Bing 翻译接口拒绝返回 403），其余请求默认带 Edge。
+ */
+export const BING_UA = getUserAgent({ includeEdge: false });
 
 export interface BingAuth {
     ig: string;

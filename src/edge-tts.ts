@@ -1,16 +1,24 @@
 import { createHash } from 'crypto';
 import { connectWs } from './mini-ws';
+import { CHROMIUM_FULL_VERSION, getUserAgent } from './ua';
 
 /**
  * Edge 神经网络语音（与参考插件同源方案）：走 Edge 浏览器公开的
- * speech.platform.bing.com WebSocket 接口，免费、无需密钥。
+ * 语音合成 WebSocket 接口，免费、无需密钥。
  * 消息格式与 Sec-MS-GEC 签名对齐 edge-tts 项目的实现。
  */
 
 const TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
-/** 签名所用的 Chromium 版本需与 Sec-MS-GEC-Version 一致 */
-const CHROMIUM_FULL_VERSION = '143.0.3650.75';
+/** 签名所用的 Chromium 版本需与 Sec-MS-GEC-Version 一致（对齐参考插件 DRM.getSecMsGecVersion） */
 const SEC_MS_GEC_VERSION = `1-${CHROMIUM_FULL_VERSION}`;
+/** 服务端关闭码：指定的音色不受支持 */
+const CODE_UNSUPPORTED_VOICE = 1007;
+/** 语速范围（%，对齐参考插件 EDGE_TTS_MIN_SPEED / MAX_SPEED） */
+export const EDGE_MIN_SPEED = -50;
+export const EDGE_MAX_SPEED = 100;
+/** 握手被服务端限流（HTTP 429）时的重试次数与退避基数（毫秒，逐次递增） */
+const HANDSHAKE_RETRIES = 2;
+const HANDSHAKE_RETRY_BASE_MS = 1000;
 const ORIGIN = 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold';
 /**
  * 2026-10 起旧域名(speech.platform.bing.com)的 WebSocket 合成返回 403（voices 列表仍在），
@@ -54,6 +62,42 @@ function pickVoice(lang: string): string {
         return VOICES[base];
     }
     return VOICES.en;
+}
+
+/** 语速限制在 [-50, 100]；非法值按正常语速处理 */
+export function clampEdgeSpeed(speed: number): number {
+    const n = Number.isFinite(speed) ? Math.round(speed) : 0;
+    return Math.min(EDGE_MAX_SPEED, Math.max(EDGE_MIN_SPEED, n));
+}
+
+/** 语速 → SSML rate 字符串：非负带 + 号（对齐参考插件 toRateString） */
+export function toRateString(speed: number): string {
+    const v = clampEdgeSpeed(speed);
+    return v >= 0 ? `+${v}` : `${v}`;
+}
+
+/** 解析实际使用的音色：设置了自定义音色则优先，否则按语言取默认音色 */
+export function resolveVoice(lang: string, override?: string): string {
+    const custom = (override ?? '').trim();
+    return custom ? custom : pickVoice(lang);
+}
+
+/** 自定义音色不受服务端支持（关闭码 1007）时抛出，由调度层清空设置并回退默认音色 */
+export class UnsupportedVoiceError extends Error {
+    constructor(readonly voice: string) {
+        super(`Edge 音色不受支持: ${voice}`);
+    }
+}
+
+/** 构建 SSML（语速见 toRateString；xml:lang 取音色所属语言） */
+export function buildSsml(text: string, voice: string, speed: number): string {
+    const locale = voice.split('-').slice(0, 2).join('-');
+    return (
+        `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='${locale}'>` +
+        `<voice name='${escapeXml(voice)}'>` +
+        `<prosody pitch='+0Hz' rate='${toRateString(speed)}%' volume='+0%'>${escapeXml(text)}</prosody>` +
+        `</voice></speak>`
+    );
 }
 
 /**
@@ -101,28 +145,30 @@ function escapeXml(text: string): string {
         .replace(/'/g, '&apos;');
 }
 
-/** 合成语音，返回 mp3 字节 */
-export function edgeSpeak(text: string, lang: string): Promise<Buffer> {
+/**
+ * 合成语音，返回 mp3 字节。
+ * @param voice 自定义音色（ShortName），留空按语言取默认音色
+ * @param speed 语速（%，范围 [-50, 100]，0 为正常）
+ */
+export function edgeSpeak(text: string, lang: string, voice?: string, speed = 0): Promise<Buffer> {
     const clipped = text.replace(/\s+/g, ' ').trim().slice(0, 400);
     if (!clipped) {
         return Promise.reject(new Error('没有可朗读的文本'));
     }
-    const voice = pickVoice(lang);
-    const locale = voice.split('-').slice(0, 2).join('-');
-    const cid = connectId();
-    const url =
-        `${WSS_URL}&ConnectionId=${cid}&Sec-MS-GEC=${secMsGec()}` +
-        `&Sec-MS-GEC-Version=${encodeURIComponent(SEC_MS_GEC_VERSION)}`;
-    const ts = jsDate();
+    const customVoice = (voice ?? '').trim();
+    const voiceName = resolveVoice(lang, voice);
+    const ssml = buildSsml(clipped, voiceName, speed);
 
     return new Promise<Buffer>((resolve, reject) => {
         let settled = false;
+        let retryTimer: ReturnType<typeof setTimeout> | undefined;
         const finish = (err: Error | undefined, mp3?: Buffer): void => {
             if (settled) {
                 return;
             }
             settled = true;
             clearTimeout(guard);
+            clearTimeout(retryTimer);
             try {
                 ws?.close();
             } catch {
@@ -140,66 +186,91 @@ export function edgeSpeak(text: string, lang: string): Promise<Buffer> {
 
         let ws: import('./mini-ws').MiniWs | undefined;
         const chunks: Buffer[] = [];
-        connectWs(
-            url,
-            {
-                Origin: ORIGIN,
-                'User-Agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROMIUM_FULL_VERSION.split('.')[0]}.0.0.0 Safari/537.36 Edg/${CHROMIUM_FULL_VERSION.split('.')[0]}.0.0.0`,
-                Pragma: 'no-cache',
-                'Cache-Control': 'no-cache',
-                Cookie: `muid=${connectId().toUpperCase()};`
-            },
-            15000
-        )
-            .then(connection => {
-                ws = connection;
-                ws.onText = data => {
-                    if (data.includes('Path:turn.end')) {
-                        finish(undefined, Buffer.concat(chunks));
-                    }
-                };
-                ws.onBinary = data => {
-                    // 二进制帧：前 2 字节为大端头部长度，头部含 Path:audio 时其后为音频数据
-                    if (data.length >= 2) {
-                        const headerLen = data.readUInt16BE(0);
-                        if (headerLen + 2 <= data.length) {
-                            const header = data.subarray(2, 2 + headerLen).toString('utf8');
-                            if (header.includes('Path:audio')) {
-                                chunks.push(data.subarray(2 + headerLen));
+        const openSocket = (attempt: number): void => {
+            if (settled) {
+                return;
+            }
+            // 每次尝试使用新的连接 ID / 请求时间戳
+            const cid = connectId();
+            const url =
+                `${WSS_URL}&ConnectionId=${cid}&Sec-MS-GEC=${secMsGec()}` +
+                `&Sec-MS-GEC-Version=${encodeURIComponent(SEC_MS_GEC_VERSION)}`;
+            const ts = jsDate();
+            connectWs(
+                url,
+                {
+                    Origin: ORIGIN,
+                    'User-Agent': getUserAgent(),
+                    Pragma: 'no-cache',
+                    'Cache-Control': 'no-cache',
+                    Cookie: `muid=${connectId().toUpperCase()};`
+                },
+                15000
+            )
+                .then(connection => {
+                    ws = connection;
+                    ws.onText = data => {
+                        if (data.includes('Path:turn.end')) {
+                            finish(undefined, Buffer.concat(chunks));
+                        }
+                    };
+                    ws.onBinary = data => {
+                        // 二进制帧：前 2 字节为大端头部长度，头部含 Path:audio 时其后为音频数据
+                        if (data.length >= 2) {
+                            const headerLen = data.readUInt16BE(0);
+                            if (headerLen + 2 <= data.length) {
+                                const header = data.subarray(2, 2 + headerLen).toString('utf8');
+                                if (header.includes('Path:audio')) {
+                                    chunks.push(data.subarray(2 + headerLen));
+                                }
                             }
                         }
+                    };
+                    ws.onClose = code => {
+                        // 自定义音色不受支持（对齐参考插件：清空自定义音色并回退默认音色）
+                        if (code === CODE_UNSUPPORTED_VOICE && customVoice) {
+                            finish(new UnsupportedVoiceError(voiceName));
+                            return;
+                        }
+                        // 1000 正常关闭；1006 为服务端发完音频后直接断开，同样视为完成
+                        if (code === 1000 || code === 1006) {
+                            finish(undefined, Buffer.concat(chunks));
+                        } else {
+                            finish(new Error(`Edge 语音连接被关闭 (${code})`));
+                        }
+                    };
+                    ws.onError = () => {
+                        // 网络错误时若已收到音频则按完成处理
+                        if (chunks.length > 0) {
+                            finish(undefined, Buffer.concat(chunks));
+                        } else {
+                            finish(new Error('Edge 语音连接出错'));
+                        }
+                    };
+                    ws.sendText(
+                        `X-Timestamp:${ts}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n` +
+                            '{"context":{"synthesis":{"audio":{"metadataoptions":' +
+                            '{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},' +
+                            '"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n'
+                    );
+                    ws.sendText(
+                        `X-RequestId:${cid}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${ts}Z\r\nPath:ssml\r\n\r\n` +
+                            ssml
+                    );
+                })
+                .catch(err => {
+                    const message = err instanceof Error ? err.message : String(err);
+                    // 握手 429 是服务端按 IP 的短期限流（间歇出现，与签名/UA 无关）：退避后重试
+                    if (attempt < HANDSHAKE_RETRIES && /HTTP 429\b/.test(message)) {
+                        retryTimer = setTimeout(
+                            () => openSocket(attempt + 1),
+                            HANDSHAKE_RETRY_BASE_MS * (attempt + 1)
+                        );
+                        return;
                     }
-                };
-                ws.onClose = code => {
-                    // 1000 正常关闭；1006 为服务端发完音频后直接断开，同样视为完成
-                    if (code === 1000 || code === 1006) {
-                        finish(undefined, Buffer.concat(chunks));
-                    } else {
-                        finish(new Error(`Edge 语音连接被关闭 (${code})`));
-                    }
-                };
-                ws.onError = () => {
-                    // 网络错误时若已收到音频则按完成处理
-                    if (chunks.length > 0) {
-                        finish(undefined, Buffer.concat(chunks));
-                    } else {
-                        finish(new Error('Edge 语音连接出错'));
-                    }
-                };
-                ws.sendText(
-                    `X-Timestamp:${ts}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n` +
-                        '{"context":{"synthesis":{"audio":{"metadataoptions":' +
-                        '{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},' +
-                        '"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n'
-                );
-                ws.sendText(
-                    `X-RequestId:${cid}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${ts}Z\r\nPath:ssml\r\n\r\n` +
-                        `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='${locale}'>` +
-                        `<voice name='${voice}'>` +
-                        `<prosody pitch='+0Hz' rate='+0%' volume='+0%'>${escapeXml(clipped)}</prosody>` +
-                        `</voice></speak>`
-                );
-            })
-            .catch(err => finish(err));
+                    finish(err instanceof Error ? err : new Error(message));
+                });
+        };
+        openSocket(0);
     });
 }

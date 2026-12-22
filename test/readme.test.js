@@ -15,8 +15,10 @@ test('README 设置项表：键名存在且默认值与 package.json 一致', ()
     assert.ok(rows.length >= 10, '设置项表应至少列出 10 项');
     for (const [, key, def] of rows) {
         assert.ok(props[key], `README 设置 ${key} 在 package.json 中不存在（已废弃或拼写错误）`);
-        const actual = String(props[key].default);
-        assert.strictEqual(def, actual, `设置 ${key} 默认值：README 写 ${def}，实际 ${actual}`);
+        // README 以 (空) 表示空字符串默认值
+        const actual = String(props[key].default ?? '');
+        const shown = def === '(空)' ? '' : def;
+        assert.strictEqual(shown, actual, `设置 ${key} 默认值：README 写 ${def}，实际 ${actual}`);
     }
 });
 

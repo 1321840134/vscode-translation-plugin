@@ -303,10 +303,10 @@ async function translateDocumentCommand(): Promise<void> {
 
 /** 语音引擎清单（translation.tts.service 的枚举，切换入口与翻译引擎合并） */
 const TTS_ENGINES: { id: string; name: string; hint: string }[] = [
-    { id: 'auto', name: '自动', hint: 'Edge 优先，失败自动回退 Google/OpenAI' },
-    { id: 'edge', name: 'Edge 神经语音', hint: '免费，无需配置' },
+    { id: 'auto', name: '自动', hint: 'Edge 优先，失败自动回退 OpenAI（已配置）/ Google' },
+    { id: 'edge', name: 'Edge 神经语音', hint: '免费，无需配置；可自定义音色与语速' },
     { id: 'google', name: 'Google 语音', hint: '免费，无需配置' },
-    { id: 'openai', name: 'OpenAI 语音', hint: '需配置 OpenAI API Key' }
+    { id: 'openai', name: 'OpenAI 语音', hint: '需配置 OpenAI API Key，可自定义模型与音色' }
 ];
 
 /**
@@ -317,7 +317,7 @@ async function switchEngineCommand(): Promise<void> {
     const currentTts = config.ttsService();
     interface EnginePick extends vscode.QuickPickItem {
         id: string;
-        cat: 'translation' | 'tts' | 'settings';
+        cat: 'translation' | 'tts' | 'settings' | 'ttsSettings';
     }
     const picks: EnginePick[] = [
         {
@@ -326,6 +326,13 @@ async function switchEngineCommand(): Promise<void> {
             detail: `跳转到 VSCode 设置: translation.${current}`,
             id: '__open_settings__',
             cat: 'settings'
+        },
+        {
+            label: '$(settings-gear) 打开语音引擎设置',
+            description: '快速配置',
+            detail: '音色 / 语速 / 朗读方式：跳转到 VSCode 设置 translation.tts',
+            id: '__open_tts_settings__',
+            cat: 'ttsSettings'
         },
         ...ENGINES.map(
             (e): EnginePick => ({
@@ -354,6 +361,10 @@ async function switchEngineCommand(): Promise<void> {
     }
     if (picked.cat === 'settings') {
         await vscode.commands.executeCommand('workbench.action.openSettings', `translation.${current}`);
+        return;
+    }
+    if (picked.cat === 'ttsSettings') {
+        await vscode.commands.executeCommand('workbench.action.openSettings', 'translation.tts');
         return;
     }
     if (picked.cat === 'tts') {
@@ -424,17 +435,28 @@ async function wordOfTheDayCommand(): Promise<void> {
 }
 
 /**
- * 一键诊断：用标准词 put 走一遍真实查询路径，直接展示引擎路径结果。
- * 用于快速判定"翻译结果/词典不符合预期"时问题出在哪一层。
+ * 一键诊断：用标准词 put 走一遍真实查询链路，弹窗展示结果，并写入
+ * globalStorage/diagnose.json（不进翻译历史）。用于判定"译文/词典不符合预期"
+ * 时问题出在哪一层；仅在用户执行命令时运行，激活时不做网络自检。
  */
-async function diagnoseCommand(): Promise<void> {
-    const lines: string[] = [];
-    lines.push(`引擎: ${config.engine()}（语音: ${config.ttsService()}）`);
+async function diagnoseCommand(context: vscode.ExtensionContext): Promise<void> {
+    const entry: Record<string, unknown> = {
+        time: new Date().toISOString(),
+        version: context.extension?.packageJSON?.version ?? '',
+        engine: config.engine(),
+        tts: config.ttsService(),
+        proxy: config.httpProxy() ?? ''
+    };
+    const lines: string[] = [`引擎: ${config.engine()}（语音: ${config.ttsService()}）`];
     await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Window, title: '正在诊断翻译链路…' },
         async () => {
             try {
                 const r = await translateQuery('put', AUTO, config.targetLanguage());
+                entry.put = r.text;
+                entry.from = r.from;
+                entry.to = r.to;
+                entry.definitions = (r.definitions ?? []).length;
                 lines.push(`put → ${r.text}`);
                 lines.push(`检测语言: ${langName(r.from)} → ${langName(r.to)} · ${r.engineName}`);
                 lines.push(`词典条目: ${(r.definitions ?? []).length}`);
@@ -442,58 +464,33 @@ async function diagnoseCommand(): Promise<void> {
                     lines.push(`  [${d.pos}] ${d.terms.slice(0, 5).join('；')}`);
                 }
                 const ok = r.text === '放' && (r.definitions ?? []).length > 0;
-                lines.push(ok ? '✅ 与参考插件一致（Bing 主路径正常）' : '⚠️ 结果与预期不符，详见扩展宿主日志（帮助→切换开发人员工具/日志）');
+                lines.push(ok ? '✅ 与参考插件一致（Bing 主路径正常）' : '⚠️ 结果与预期不符，请查看下方诊断记录文件');
             } catch (e) {
+                entry.error = errMessage(e);
                 lines.push(`查询失败: ${errMessage(e)}`);
             }
         }
     );
-    const message = lines.join('\n');
-    console.log(`[translation][diagnose] ${message.replace(/\n/g, ' | ')}`);
-    void vscode.window.showInformationMessage(message, '确定');
-}
-
-/**
- * 激活时自动链路自检：后台用标准词 put 走真实翻译链路，结果写入
- * globalStorage/diagnose.json（不弹窗、不进历史），供排障直接读取。
- */
-function autoDiagnose(context: vscode.ExtensionContext): void {
-    void (async () => {
-        const entry: Record<string, unknown> = {
-            time: new Date().toISOString(),
-            version: '0.7.6',
-            engine: config.engine(),
-            tts: config.ttsService(),
-            proxy: config.httpProxy() ?? ''
-        };
-        try {
-            const r = await translateQuery('put', AUTO, config.targetLanguage());
-            entry.put = r.text;
-            entry.from = r.from;
-            entry.to = r.to;
-            entry.definitions = (r.definitions ?? []).length;
-            entry.definitionSample = (r.definitions ?? [])
-                .slice(0, 2)
-                .map(d => `[${d.pos}] ${d.terms.slice(0, 4).join(';')}`)
-                .join(' | ');
-        } catch (e) {
-            entry.error = e instanceof Error ? e.message : String(e);
-        }
-        try {
-            const dir = context.globalStorageUri.fsPath;
-            fs.mkdirSync(dir, { recursive: true });
-            fs.writeFileSync(path.join(dir, 'diagnose.json'), JSON.stringify(entry, null, 2), 'utf8');
-        } catch {
-            // 写盘失败不影响功能
-        }
-    })();
+    let reportPath = '';
+    try {
+        const dir = context.globalStorageUri.fsPath;
+        fs.mkdirSync(dir, { recursive: true });
+        reportPath = path.join(dir, 'diagnose.json');
+        fs.writeFileSync(reportPath, JSON.stringify(entry, null, 2), 'utf8');
+    } catch {
+        // 写盘失败不影响弹窗展示
+    }
+    if (reportPath) {
+        lines.push(`诊断记录: ${reportPath}`);
+    }
+    console.log(`[translation][diagnose] ${lines.join(' | ')}`);
+    void vscode.window.showInformationMessage(lines.join('\n'), '确定');
 }
 
 export function activate(context: vscode.ExtensionContext): void {
     storage.init(context);
     initStatusBar(context);
     showFirstRunGuide(context);
-    autoDiagnose(context);
 
     const commands: [string, () => Promise<void> | void][] = [
         ['translation.showDialog', () => showPanel({ focusInput: true })],
@@ -512,7 +509,7 @@ export function activate(context: vscode.ExtensionContext): void {
         ['translation.clearHistory', clearHistoryCommand],
         ['translation.exportWordBook', exportWordBook],
         ['translation.wordOfTheDay', wordOfTheDayCommand],
-        ['translation.diagnose', diagnoseCommand]
+        ['translation.diagnose', () => diagnoseCommand(context)]
     ];
 
     for (const [id, handler] of commands) {
